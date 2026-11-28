@@ -13,7 +13,6 @@ void ntp_state_set_time(ntp_state_t *s, uint32_t epoch, int64_t now_us)
 {
     s->base_epoch = epoch;
     s->base_us = now_us;
-    s->time_set = true;
 }
 
 void ntp_state_now(const ntp_state_t *s, int64_t now_us, uint32_t *epoch, uint32_t *msec)
@@ -44,9 +43,13 @@ ntp_verdict_t ntp_state_handle(ntp_state_t *s, const uint8_t *pkt, size_t len, u
     ntp_state_now(s, recv_us, &recv_epoch, &recv_msec);
     ntp_state_now(s, tx_us, &tx_epoch, &tx_msec);
     ntp_build_reply(out, pkt, recv_epoch, recv_msec, tx_epoch, tx_msec);
-    s->replies++;
-    s->last_epoch = tx_epoch;
     return NTP_REPLY;
+}
+
+void ntp_state_sent(ntp_state_t *s, const uint8_t out[NTP_PACKET_SIZE])
+{
+    s->replies++;
+    s->last_epoch = ntp_read_epoch(out, NTP_OFFSET_TRANSMIT);
 }
 
 int ntp_state_stat_json(const ntp_state_t *s, int64_t now_us, char *buf, size_t len)
@@ -74,7 +77,7 @@ bool ntp_parse_epoch(const char *text, uint32_t *epoch)
         if (*p < '0' || *p > '9')
             return false;
         value = value * 10 + (uint64_t)(*p - '0');
-        if (value > UINT32_MAX)
+        if (value > NTP_MAX_EPOCH)
             return false;
     }
     if (value == 0)

@@ -39,6 +39,9 @@ static void test_reply_counts_and_stamps(void)
     const int64_t at = BASE_US + 1000000;
     assert(ntp_state_handle(&s, req, sizeof req, CLIENT_IP, at, at, out) == NTP_REPLY);
     assert(s.requests == 1);
+    assert(s.replies == 0); /* counted only once the reply has left */
+    assert(s.last_epoch == 0);
+    ntp_state_sent(&s, out);
     assert(s.replies == 1);
     assert(s.last_epoch == BASE_EPOCH + 1);
     assert(s.last_client == CLIENT_IP);
@@ -84,6 +87,7 @@ static void test_start_twice_keeps_counters(void)
     uint8_t req[NTP_PACKET_SIZE], out[NTP_PACKET_SIZE];
     make_request(req);
     ntp_state_handle(&s, req, sizeof req, CLIENT_IP, BASE_US, BASE_US, out);
+    ntp_state_sent(&s, out);
 
     ntp_state_set_time(&s, 1800000000UL, 9000000);
     assert(s.requests == 1);
@@ -129,8 +133,10 @@ static void test_parse_epoch(void)
 {
     uint32_t e = 7;
     assert(ntp_parse_epoch("1767225600", &e) && e == 1767225600UL);
-    assert(ntp_parse_epoch("4294967295", &e) && e == 4294967295UL);
-    const char *bad[] = {"", "0", "-5", "abc", "12a", " 12", "4294967296", "99999999999999999999"};
+    /* Last second NTP era 0 can carry: 2036-02-07 06:28:15 UTC */
+    assert(ntp_parse_epoch("2085978495", &e) && e == 2085978495UL);
+    const char *bad[] = {"", "0", "-5", "abc", "12a", " 12", "2085978496", "4294967295",
+                         "4294967296", "99999999999999999999"};
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         e = 7;
         assert(!ntp_parse_epoch(bad[i], &e));

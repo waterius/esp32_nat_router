@@ -7,10 +7,16 @@
 **Architecture:** новый компонент `components/ntp_server`. Чистый C без ESP-IDF — разбор и сборка
 пакета (`ntp_packet.h`, перенос из METF) и состояние сервера (`ntp_state.c`: часы, счётчики,
 решение «ответить / промолчать / не наш пакет», JSON для `stat`) — проверяется хостовым тестом
-`cc`. Тонкий слой ESP-IDF (`ntp_server.c`) — задача FreeRTOS с BSD-сокетом на UDP 123, живёт
-только пока сервер запущен. Команда `ntp` (`cmd_ntp.c`) регистрируется рядом с `register_router()`.
+`cc`. Тонкий слой ESP-IDF (`ntp_server.c`) — raw UDP API lwIP: обработчик пакетов и команды
+консоли выполняются в потоке lwIP (`esp_netif_tcpip_exec`), своей задачи и блокировок нет. Команда
+`ntp` (`cmd_ntp.c`) регистрируется рядом с `register_router()`.
 
-**Tech Stack:** ESP-IDF v5.5.4 (так собран upstream 2.5.0), C, lwIP sockets, esp_console; хостовые тесты — `cc` + `assert`.
+> **Поправка после ревью PR #1.** Первая версия Task 3 — задача FreeRTOS с BSD-сокетом, мьютексом и
+> семафорами — дала гонки `start`/`stop` между последовательной консолью и SSH и зависание второго
+> `stop`. Task 3 переделан на raw API в потоке lwIP: состояние трогает один поток, `stop` закрывает
+> порт синхронно, гонкам негде взяться. Описание Task 3 ниже — уже новое.
+
+**Tech Stack:** ESP-IDF v5.5.4 (так собран upstream 2.5.0), C, lwIP raw UDP API, esp_console; хостовые тесты — `cc` + `assert`.
 
 **Spec:** `docs/superpowers/specs/2026-11-28-ntp-server-design.md`
 
@@ -19,7 +25,7 @@
 - База — ветка `task_stand_one_clip` от master форка 2.5.0 (`b394aaf`).
 - Команды: `ntp start <epoch>`, `ntp time <epoch>`, `ntp stop`, `ntp drop 1|0`, `ntp stat`.
 - `ntp stat` — одна строка JSON с полями `running`, `dropping`, `epoch`, `requests`, `replies`, `dropped`, `ignored`, `last_epoch`, `last_client`.
-- После загрузки сервер выключен; выключенный не держит ни задачи, ни сокета, ни буферов.
+- После загрузки сервер выключен; выключенный не держит ни сокета, ни буферов.
 - Ответ — только на запрос клиента (mode 3, ≥ 48 байт); leap 0, stratum 1, версия клиента, его transmit stamp — в originate; порт источника 123.
 - Счётчики `stop`/`start` не сбрасывают.
 - `epoch` — unix-секунды, не ноль; после назначения время идёт от `esp_timer_get_time()`.
@@ -40,8 +46,8 @@
 ### Task 1: Пакет NTP на чистом C
 
 **Files:**
-- Create: `components/ntp_server/ntp_packet.h` — перенос `/Users/dontsov/CODE/metf/src/ntp_packet.h`
-- Create: `test/host/test_ntp_packet.c` — перенос `/Users/dontsov/CODE/metf/test/test_ntp_packet/test_ntp_packet.cpp`
+- Create: `components/ntp_server/ntp_packet.h` — перенос `src/ntp_packet.h` из репозитория METF
+- Create: `test/host/test_ntp_packet.c` — перенос `test/test_ntp_packet/test_ntp_packet.cpp` из репозитория METF
 - Create: `test/host/run.sh`
 
 **Interfaces:**
@@ -119,23 +125,23 @@
 - Consumes: Task 2.
 - Produces:
   ```c
-  esp_err_t ntp_server_start(uint32_t epoch);   /* ESP_FAIL — порт 123 не занять */
-  void ntp_server_set_time(uint32_t epoch);
-  void ntp_server_stop(void);
-  void ntp_server_set_drop(bool on);
-  void ntp_server_stat_json(char *buf, size_t len);
+  esp_err_t ntp_server_start(uint32_t epoch);   /* ESP_ERR_NO_MEM; ESP_FAIL — порт 123 занят */
+  esp_err_t ntp_server_set_time(uint32_t epoch);/* ESP_ERR_INVALID_STATE — не запущен */
+  esp_err_t ntp_server_stop(void);
+  esp_err_t ntp_server_set_drop(bool on);
+  esp_err_t ntp_server_stat_json(char *buf, size_t len);
   ```
 
 - [ ] **Step 1: CMake компонента** — по образцу `components/syslog/CMakeLists.txt`:
-  `SRCS "ntp_server.c" "ntp_state.c"`, `INCLUDE_DIRS "include" "."`, `REQUIRES lwip esp_timer log freertos`, `-Os`.
-- [ ] **Step 2: Реализовать `ntp_server.c`.** Одно статическое `ntp_state_t` под мьютексом
-  (`SemaphoreHandle_t`, создаётся при первом `start`). `start`: если работает — только
-  `set_time`; иначе сокет `AF_INET/SOCK_DGRAM`, `bind(INADDR_ANY:123)` (в том числе со стороны
-  аплинка — так плату проверить с Mac), `SO_RCVTIMEO` 100 мс, задача `ntp_srv` со стеком 3072.
-  Задача: `recvfrom` → `ntp_state_handle` под мьютексом → `sendto` при `NTP_REPLY`; при флаге
-  остановки закрывает сокет, отдаёт семафор и `vTaskDelete(NULL)`. `stop` ставит флаг и ждёт
-  семафор до 1 с, затем `running = false`. Метки `recv_us`/`tx_us` — `esp_timer_get_time()`
-  сразу после `recvfrom` и перед `sendto`.
+  `SRCS "ntp_server.c" "ntp_state.c"`, `INCLUDE_DIRS "include" "."`, `REQUIRES lwip esp_netif esp_timer`, `-Os`.
+- [ ] **Step 2: Реализовать `ntp_server.c`.** Статические `ntp_state_t` и `struct udp_pcb *`;
+  трогает их только поток lwIP (сборка без core locking — raw API из другой задачи нельзя). Каждая
+  публичная функция передаёт команду в `esp_netif_tcpip_exec` и возвращает её код: вызов
+  синхронный и сериализован (`esp_netif_lwip.c`, `esp_netif_lwip_ipc_call_msg`). `start`: если
+  слушает — только время; иначе `udp_new_ip_type(IPADDR_TYPE_ANY)`, `udp_bind(IP_ANY_TYPE, 123)`
+  (в том числе со стороны аплинка — так плату проверить с Mac), `udp_recv`, и лишь затем время.
+  `stop`: `udp_remove` — на возврате порт закрыт. Обработчик: `ntp_state_handle` → `udp_sendto`
+  при `NTP_REPLY` → `ntp_state_sent` только при `ERR_OK`. Логов в потоке lwIP нет.
 - [ ] **Step 3: Сборка** (ESP-IDF ставится в Task 5, шаг 1 — сделать его первым, если ещё нет):
   `idf.py -B build_eth -D SDKCONFIG=sdkconfig.eth -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.eth_common;sdkconfig.defaults.wt32_eth01" build` — без ошибок и предупреждений в `components/ntp_server`.
 - [ ] **Step 4: Коммит** `ntp_server: сервер на UDP 123`.

@@ -1,173 +1,125 @@
 #include "ntp_server.h"
 
-#include <errno.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/time.h>
 
-#include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_timer.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
-#include "freertos/task.h"
-#include "lwip/sockets.h"
+#include "lwip/pbuf.h"
+#include "lwip/udp.h"
 
 #include "ntp_state.h"
 
-static const char *TAG = "ntp_server";
-
-#define NTP_TASK_STACK 3072
-#define NTP_TASK_PRIO 5
-#define NTP_RECV_TIMEOUT_MS 100
+/* Everything below runs on the lwIP thread: packets arrive there and console
+ * commands are handed over with esp_netif_tcpip_exec(). One thread owns the
+ * state, so there is nothing to lock, and when a command returns its effect on
+ * the port is already done. Core locking is off in this build, so the raw API
+ * must not be called from any other task. */
 
 static ntp_state_t s_state;
-static SemaphoreHandle_t s_lock;
-static SemaphoreHandle_t s_stopped;
-static volatile bool s_stop_requested;
+static struct udp_pcb *s_pcb;
 
-static void lock(void) { xSemaphoreTake(s_lock, portMAX_DELAY); }
-static void unlock(void) { xSemaphoreGive(s_lock); }
-
-static bool ensure_sync_objects(void)
+static void on_packet(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port)
 {
-    if (s_lock == NULL) {
-        s_lock = xSemaphoreCreateMutex();
-        s_stopped = xSemaphoreCreateBinary();
-        if (s_lock == NULL || s_stopped == NULL)
-            return false;
-        ntp_state_init(&s_state);
-    }
-    return true;
+    (void)arg;
+    const int64_t recv_us = esp_timer_get_time();
+    uint8_t pkt[NTP_PACKET_SIZE];
+    uint8_t out[NTP_PACKET_SIZE];
+    const u16_t len = p->tot_len;
+    pbuf_copy_partial(p, pkt, sizeof pkt, 0);
+    pbuf_free(p);
+
+    const uint32_t client = IP_IS_V4(addr) ? ip4_addr_get_u32(ip_2_ip4(addr)) : 0;
+    if (ntp_state_handle(&s_state, pkt, len, client, recv_us, esp_timer_get_time(), out) != NTP_REPLY)
+        return;
+
+    struct pbuf *reply = pbuf_alloc(PBUF_TRANSPORT, NTP_PACKET_SIZE, PBUF_RAM);
+    if (reply == NULL)
+        return;
+    memcpy(reply->payload, out, NTP_PACKET_SIZE);
+    if (udp_sendto(pcb, reply, addr, port) == ERR_OK)
+        ntp_state_sent(&s_state, out);
+    pbuf_free(reply);
 }
 
-/* The task owns its socket: a global would let a late close() from a stopping
- * task hit the socket of the next start. */
-static void ntp_task(void *arg)
+typedef enum { OP_START, OP_TIME, OP_STOP, OP_DROP, OP_STAT } ntp_op_t;
+
+typedef struct {
+    ntp_op_t op;
+    uint32_t epoch;
+    bool drop;
+    char *buf;
+    size_t len;
+} ntp_cmd_t;
+
+static esp_err_t run_on_lwip(void *ctx)
 {
-    const int sock = (int)(intptr_t)arg;
-    uint8_t pkt[NTP_PACKET_SIZE * 2];
-    uint8_t out[NTP_PACKET_SIZE];
+    ntp_cmd_t *cmd = ctx;
 
-    while (!s_stop_requested) {
-        struct sockaddr_in from;
-        socklen_t from_len = sizeof from;
-        const int n = recvfrom(sock, pkt, sizeof pkt, 0, (struct sockaddr *)&from, &from_len);
-        if (n < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
-                vTaskDelay(pdMS_TO_TICKS(NTP_RECV_TIMEOUT_MS)); /* never spin at this priority */
-            continue;
+    switch (cmd->op) {
+    case OP_START:
+        if (s_pcb == NULL) {
+            struct udp_pcb *pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
+            if (pcb == NULL)
+                return ESP_ERR_NO_MEM;
+            if (udp_bind(pcb, IP_ANY_TYPE, NTP_PORT) != ERR_OK) {
+                udp_remove(pcb);
+                return ESP_FAIL;
+            }
+            udp_recv(pcb, on_packet, NULL);
+            s_pcb = pcb;
+            s_state.running = true;
         }
-        const int64_t recv_us = esp_timer_get_time();
-
-        lock();
-        const ntp_verdict_t verdict = ntp_state_handle(&s_state, pkt, (size_t)n, from.sin_addr.s_addr,
-                                                       recv_us, esp_timer_get_time(), out);
-        unlock();
-
-        if (verdict == NTP_REPLY)
-            sendto(sock, out, sizeof out, 0, (struct sockaddr *)&from, from_len);
+        ntp_state_set_time(&s_state, cmd->epoch, esp_timer_get_time());
+        return ESP_OK;
+    case OP_TIME:
+        if (s_pcb == NULL)
+            return ESP_ERR_INVALID_STATE;
+        ntp_state_set_time(&s_state, cmd->epoch, esp_timer_get_time());
+        return ESP_OK;
+    case OP_STOP:
+        if (s_pcb != NULL) {
+            udp_remove(s_pcb);
+            s_pcb = NULL;
+            s_state.running = false;
+        }
+        return ESP_OK;
+    case OP_DROP:
+        s_state.dropping = cmd->drop;
+        return ESP_OK;
+    case OP_STAT:
+        ntp_state_stat_json(&s_state, esp_timer_get_time(), cmd->buf, cmd->len);
+        return ESP_OK;
     }
+    return ESP_ERR_INVALID_ARG;
+}
 
-    close(sock);
-    xSemaphoreGive(s_stopped);
-    vTaskDelete(NULL);
+static esp_err_t run(ntp_cmd_t cmd)
+{
+    return esp_netif_tcpip_exec(run_on_lwip, &cmd);
 }
 
 esp_err_t ntp_server_start(uint32_t epoch)
 {
-    if (!ensure_sync_objects())
-        return ESP_ERR_NO_MEM;
-
-    lock();
-    ntp_state_set_time(&s_state, epoch, esp_timer_get_time());
-    const bool running = s_state.running;
-    unlock();
-    if (running)
-        return ESP_OK;
-
-    const int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock < 0)
-        return ESP_FAIL;
-
-    struct sockaddr_in addr = {
-        .sin_family = AF_INET,
-        .sin_port = htons(NTP_PORT),
-        .sin_addr.s_addr = htonl(INADDR_ANY),
-    };
-    const struct timeval timeout = {.tv_sec = 0, .tv_usec = NTP_RECV_TIMEOUT_MS * 1000};
-    if (bind(sock, (struct sockaddr *)&addr, sizeof addr) != 0 ||
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0) {
-        ESP_LOGW(TAG, "unable to listen on udp %d: errno %d", NTP_PORT, errno);
-        close(sock);
-        return ESP_FAIL;
-    }
-
-    s_stop_requested = false;
-    xSemaphoreTake(s_stopped, 0);
-    if (xTaskCreate(ntp_task, "ntp_srv", NTP_TASK_STACK, (void *)(intptr_t)sock, NTP_TASK_PRIO, NULL) != pdPASS) {
-        close(sock);
-        return ESP_ERR_NO_MEM;
-    }
-
-    lock();
-    s_state.running = true;
-    unlock();
-    ESP_LOGI(TAG, "listening on udp %d, epoch %lu", NTP_PORT, (unsigned long)epoch);
-    return ESP_OK;
+    return run((ntp_cmd_t){.op = OP_START, .epoch = epoch});
 }
 
-void ntp_server_set_time(uint32_t epoch)
+esp_err_t ntp_server_set_time(uint32_t epoch)
 {
-    if (!ensure_sync_objects())
-        return;
-    lock();
-    ntp_state_set_time(&s_state, epoch, esp_timer_get_time());
-    unlock();
+    return run((ntp_cmd_t){.op = OP_TIME, .epoch = epoch});
 }
 
-void ntp_server_stop(void)
+esp_err_t ntp_server_stop(void)
 {
-    if (!ntp_server_running())
-        return;
-
-    /* Bounded by one receive timeout plus one sendto; returning earlier would
-     * report a closed port that still answers. */
-    s_stop_requested = true;
-    xSemaphoreTake(s_stopped, portMAX_DELAY);
-
-    lock();
-    s_state.running = false;
-    unlock();
-    ESP_LOGI(TAG, "stopped");
+    return run((ntp_cmd_t){.op = OP_STOP});
 }
 
-bool ntp_server_running(void)
+esp_err_t ntp_server_set_drop(bool on)
 {
-    if (s_lock == NULL)
-        return false;
-    lock();
-    const bool running = s_state.running;
-    unlock();
-    return running;
+    return run((ntp_cmd_t){.op = OP_DROP, .drop = on});
 }
 
-void ntp_server_set_drop(bool on)
+esp_err_t ntp_server_stat_json(char *buf, size_t len)
 {
-    if (!ensure_sync_objects())
-        return;
-    lock();
-    s_state.dropping = on;
-    unlock();
-}
-
-void ntp_server_stat_json(char *buf, size_t len)
-{
-    if (!ensure_sync_objects()) {
-        snprintf(buf, len, "{}");
-        return;
-    }
-    lock();
-    ntp_state_stat_json(&s_state, esp_timer_get_time(), buf, len);
-    unlock();
+    return run((ntp_cmd_t){.op = OP_STAT, .buf = buf, .len = len});
 }
