@@ -66,6 +66,7 @@
 #include "pcap_capture.h"
 #include "remote_console.h"
 #include "syslog_client.h"
+#include "ntp_server.h"
 #include "oled_display.h"
 #include "led_strip_status.h"
 #if !defined(CONFIG_IDF_TARGET_ESP32C5)
@@ -1716,6 +1717,7 @@ void app_main(void)
     esp_console_register_help_command();
     register_system();
     register_router();
+    register_ntp();
 
 #if CONFIG_MQTT_HOMEASSISTANT
     mqtt_ha_init();
