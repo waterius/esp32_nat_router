@@ -18,10 +18,12 @@ esp_err_t ntp_server_start(uint32_t epoch);
 /* Move the clock, keep listening; ESP_ERR_INVALID_STATE when not running */
 esp_err_t ntp_server_set_time(uint32_t epoch);
 
-/* Close the port: on return a client already gets "port unreachable" */
+/* Close the port: on return a client already gets "port unreachable".
+ * Also lifts drop; counters stay. */
 esp_err_t ntp_server_stop(void);
 
-/* Keep the port open but answer nothing, like an unreachable internet server */
+/* Keep the port open but answer nothing, like an unreachable internet server.
+ * Set while stopped, it applies from the next start. */
 esp_err_t ntp_server_set_drop(bool on);
 
 /* One line of JSON: running, dropping, epoch, requests, replies, dropped,

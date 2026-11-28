@@ -46,6 +46,12 @@ ntp_verdict_t ntp_state_handle(ntp_state_t *s, const uint8_t *pkt, size_t len, u
     return NTP_REPLY;
 }
 
+void ntp_state_stopped(ntp_state_t *s)
+{
+    s->running = false;
+    s->dropping = false;
+}
+
 void ntp_state_sent(ntp_state_t *s, const uint8_t out[NTP_PACKET_SIZE])
 {
     s->replies++;

@@ -8,7 +8,7 @@
 
 #define BASE_EPOCH 1767225600UL
 #define BASE_US 5000000LL
-#define CLIENT_IP 0x2A01A8C0UL /* 192.168.1.42 in network byte order on a little-endian host */
+static uint32_t CLIENT_IP; /* 192.168.1.42 as lwIP stores it: bytes in network order */
 
 static void make_request(uint8_t *req)
 {
@@ -129,6 +129,24 @@ static void test_stat_names_last_client(void)
     assert(strstr(buf, "\"epoch\":1767225600,") != NULL);
 }
 
+static void test_stop_clears_drop_keeps_counters(void)
+{
+    ntp_state_t s;
+    ntp_state_init(&s);
+    ntp_state_set_time(&s, BASE_EPOCH, BASE_US);
+    s.running = true;
+    s.dropping = true;
+    uint8_t req[NTP_PACKET_SIZE], out[NTP_PACKET_SIZE];
+    make_request(req);
+    ntp_state_handle(&s, req, sizeof req, CLIENT_IP, BASE_US, BASE_US, out);
+
+    ntp_state_stopped(&s);
+    assert(!s.running);
+    assert(!s.dropping);
+    assert(s.requests == 1);
+    assert(s.dropped == 1);
+}
+
 static void test_parse_epoch(void)
 {
     uint32_t e = 7;
@@ -147,6 +165,7 @@ static void test_parse_epoch(void)
 
 int main(void)
 {
+    memcpy(&CLIENT_IP, (const uint8_t[]){192, 168, 1, 42}, sizeof CLIENT_IP);
     test_time_runs_from_set();
     test_reply_counts_and_stamps();
     test_drop_counts_without_reply();
@@ -154,7 +173,8 @@ int main(void)
     test_start_twice_keeps_counters();
     test_stat_before_any_request();
     test_stat_names_last_client();
+    test_stop_clears_drop_keeps_counters();
     test_parse_epoch();
-    printf("test_ntp_state: 8 checks passed\n");
+    printf("test_ntp_state: 9 checks passed\n");
     return 0;
 }

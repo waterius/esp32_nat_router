@@ -29,8 +29,7 @@ static void on_packet(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_a
     pbuf_copy_partial(p, pkt, sizeof pkt, 0);
     pbuf_free(p);
 
-    const uint32_t client = IP_IS_V4(addr) ? ip4_addr_get_u32(ip_2_ip4(addr)) : 0;
-    if (ntp_state_handle(&s_state, pkt, len, client, recv_us, esp_timer_get_time(), out) != NTP_REPLY)
+    if (ntp_state_handle(&s_state, pkt, len, ip4_addr_get_u32(ip_2_ip4(addr)), recv_us, esp_timer_get_time(), out) != NTP_REPLY)
         return;
 
     struct pbuf *reply = pbuf_alloc(PBUF_TRANSPORT, NTP_PACKET_SIZE, PBUF_RAM);
@@ -59,10 +58,11 @@ static esp_err_t run_on_lwip(void *ctx)
     switch (cmd->op) {
     case OP_START:
         if (s_pcb == NULL) {
-            struct udp_pcb *pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
+            /* IPv4 only: the bench is IPv4, and last_client has no room for v6 */
+            struct udp_pcb *pcb = udp_new_ip_type(IPADDR_TYPE_V4);
             if (pcb == NULL)
                 return ESP_ERR_NO_MEM;
-            if (udp_bind(pcb, IP_ANY_TYPE, NTP_PORT) != ERR_OK) {
+            if (udp_bind(pcb, IP4_ADDR_ANY, NTP_PORT) != ERR_OK) {
                 udp_remove(pcb);
                 return ESP_FAIL;
             }
@@ -81,7 +81,7 @@ static esp_err_t run_on_lwip(void *ctx)
         if (s_pcb != NULL) {
             udp_remove(s_pcb);
             s_pcb = NULL;
-            s_state.running = false;
+            ntp_state_stopped(&s_state);
         }
         return ESP_OK;
     case OP_DROP:

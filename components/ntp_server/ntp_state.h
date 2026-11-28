@@ -35,6 +35,10 @@ void ntp_state_now(const ntp_state_t *s, int64_t now_us, uint32_t *epoch, uint32
 ntp_verdict_t ntp_state_handle(ntp_state_t *s, const uint8_t *pkt, size_t len, uint32_t client_ip,
                                int64_t recv_us, int64_t tx_us, uint8_t out[NTP_PACKET_SIZE]);
 
+/* The listener is gone: off, and no silence carried into the next start.
+ * Counters stay. */
+void ntp_state_stopped(ntp_state_t *s);
+
 /* The reply `out` has left: count it */
 void ntp_state_sent(ntp_state_t *s, const uint8_t out[NTP_PACKET_SIZE]);
 

@@ -35,9 +35,9 @@
 
 ## Review Focus
 
-- `ntp stop` и сразу запрос → клиент получает «port unreachable», а не ответ: `stop` возвращается только после того, как задача закрыла сокет (Task 3, шаг проверки на плате).
-- `ntp start` при работающем сервере → только переставляет время: второго сокета нет, счётчики целы (Task 2 `test_start_twice_keeps_counters`, Task 3).
-- Мусор вместо epoch (`abc`, `0`, `-5`, `4294967296`, пусто) → ошибка, сервер не меняется (Task 4).
+- `ntp stop` и сразу запрос → клиент получает «port unreachable», а не ответ: `stop` закрывает порт в потоке lwIP и возвращается уже после этого (Task 3, шаг проверки на плате).
+- `ntp start` при работающем сервере → только переставляет время: второго слушателя нет, счётчики целы (Task 2 `test_start_twice_keeps_counters`, Task 3).
+- Мусор вместо epoch (`abc`, `0`, `-5`, `2085978496`, `4294967296`, пусто) → ошибка, сервер не меняется (Task 4).
 - Короткий пакет и пакет сервера (mode 4) → `ignored`, без ответа (Task 1, Task 2).
 - `stat` до первого запроса → `last_client` = `"0.0.0.0"`, `last_epoch` = 0, `epoch` идёт от загрузки (Task 2 `test_stat_before_any_request`).
 
@@ -84,7 +84,7 @@
 - Produces:
   ```c
   typedef struct {
-      bool running, dropping, time_set;
+      bool running, dropping;
       uint32_t base_epoch; int64_t base_us;
       uint32_t requests, replies, dropped, ignored, last_epoch;
       uint32_t last_client;            /* IPv4, порядок байт сети; 0 — запросов не было */
@@ -95,13 +95,16 @@
   void ntp_state_now(const ntp_state_t *s, int64_t now_us, uint32_t *epoch, uint32_t *msec);
   ntp_verdict_t ntp_state_handle(ntp_state_t *s, const uint8_t *pkt, size_t len, uint32_t client_ip,
                                  int64_t recv_us, int64_t tx_us, uint8_t out[NTP_PACKET_SIZE]);
+  void ntp_state_stopped(ntp_state_t *s);                       /* off, drop снят, счётчики целы */
+  void ntp_state_sent(ntp_state_t *s, const uint8_t out[NTP_PACKET_SIZE]); /* ответ ушёл */
   int ntp_state_stat_json(const ntp_state_t *s, int64_t now_us, char *buf, size_t len);
-  bool ntp_parse_epoch(const char *text, uint32_t *epoch);
+  bool ntp_parse_epoch(const char *text, uint32_t *epoch);       /* 1..NTP_MAX_EPOCH */
   ```
   Правила `handle`: каждый пакет — `requests++`, `last_client = client_ip`; не запрос клиента →
-  `ignored++`, `NTP_IGNORE`; `dropping` → `dropped++`, `NTP_DROP`; иначе `out` собран,
-  `replies++`, `last_epoch` = секунды метки отправки, `NTP_REPLY`. `ntp_state_now` без
-  `time_set` — секунды от `now_us = 0`. `ntp_parse_epoch` — только десятичные цифры, 1…4294967295.
+  `ignored++`, `NTP_IGNORE`; `dropping` → `dropped++`, `NTP_DROP`; иначе `out` собран, `NTP_REPLY`.
+  `replies++` и `last_epoch` (секунды метки отправки) — в `ntp_state_sent`, только когда ответ ушёл.
+  `ntp_state_now` до первого `set_time` — секунды от `now_us = 0`. `ntp_parse_epoch` — только
+  десятичные цифры, 1…`NTP_MAX_EPOCH` = 2085978495 (07.02.2036: дальше метка NTP эры 0 переполняется).
 
 - [ ] **Step 1: Тесты** в `test/host/test_ntp_state.c`:
   - `test_time_runs_from_set`: `set_time(s, 1767225600, 5000000)`; `now(s, 7250000)` → epoch `1767225602`, msec `250`.
@@ -158,9 +161,11 @@
 
 - [ ] **Step 1: Реализовать `ntp`** — одна команда, разбор `argv` вручную, `.help` перечисляет пять форм.
   Ответы (stdout, по одной строке): `start|time|stop|drop` → `ok`; `stat` → JSON из
-  `ntp_server_stat_json`. Ошибки (код возврата 1): нет или неверный epoch → `ntp: epoch must be 1..4294967295`;
+  `ntp_server_stat_json`. Ошибки (код возврата 1): нет или неверный epoch → `ntp: epoch must be 1..2085978495`;
   `drop` не `0`/`1` → `ntp: drop takes 1 or 0`; `time` при выключенном сервере → `ntp: not running`;
-  неудача `bind` → `ntp: unable to listen on udp 123`; неизвестная форма → текст `.help`.
+  порт 123 занят → `ntp: udp 123 is taken`; нет памяти → `ntp: out of memory`; неизвестная
+  форма → текст `.help`. `stop` снимает `drop`; `drop` при выключенном сервере действует со
+  следующего `start`.
 - [ ] **Step 2: Сборка** — команда из Task 3, шаг 3: без ошибок.
 - [ ] **Step 3: Коммит** `ntp_server: команда консоли ntp`.
 

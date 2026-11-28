@@ -7,15 +7,12 @@ src="$root/components/ntp_server"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-extra=""
-[ -f "$src/ntp_state.c" ] && extra="$src/ntp_state.c"
-
 n=0
 for t in "$root"/test/host/test_*.c; do
     [ -e "$t" ] || continue
     bin="$out/$(basename "$t" .c)"
     # -UNDEBUG: the tests are plain assert()s and must never compile away
-    cc -std=c11 -Wall -Wextra -Werror -UNDEBUG -I "$src" "$t" $extra -o "$bin"
+    cc -std=c11 -Wall -Wextra -Werror -UNDEBUG -I "$src" "$t" "$src/ntp_state.c" -o "$bin"
     "$bin"
     n=$((n + 1))
 done
